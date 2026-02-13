@@ -1,74 +1,82 @@
 import json
 import logging
+from typing import Dict, List, Optional
+
 import requests
-from typing import Dict, Optional, List
+
+from config import OLLAMA_HOST, OLLAMA_MODEL
+from memory import retrieve_similar, store_persona
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Ollama configuration
-OLLAMA_HOST = "http://localhost:11434"
-OLLAMA_MODEL = "mistral"  # Can be changed to llama2, neural-chat, etc.
-
 
 class OllamaConnectionError(Exception):
-    """Custom exception for Ollama connection issues"""
-    pass
+    """Custom exception for Ollama connection issues."""
+
 
 
 def check_ollama_connection() -> bool:
-    """
-    Check if Ollama is running and accessible.
-    Returns True if connection is successful, False otherwise.
-    """
+    """Check if Ollama is running and accessible."""
     try:
         response = requests.get(f"{OLLAMA_HOST}/api/models", timeout=5)
         return response.status_code == 200
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Ollama connection failed: {str(e)}")
+    except requests.exceptions.RequestException as exc:
+        logger.error("Ollama connection failed: %s", exc)
         return False
 
 
+
 def get_available_models() -> List[str]:
-    """Fetch list of available models from Ollama"""
+    """Fetch list of available models from Ollama."""
     try:
         response = requests.get(f"{OLLAMA_HOST}/api/models", timeout=5)
         if response.status_code == 200:
             data = response.json()
             return [model["name"].split(":")[0] for model in data.get("models", [])]
-    except Exception as e:
-        logger.error(f"Failed to fetch models: {str(e)}")
+    except Exception as exc:
+        logger.error("Failed to fetch models: %s", exc)
     return []
 
 
-def generate_messages(persona: Dict, examples: List[Dict] = None) -> Dict[str, str]:
+
+def generate_messages(
+    persona: Dict,
+    examples: Optional[List[Dict]] = None,
+    use_memory_examples: bool = True,
+    top_k: int = 3,
+    save_persona: bool = True,
+) -> Dict[str, str]:
     """
-    Generate personalized outreach messages across 5 channels using Ollama.
-    
-    Args:
-        persona: Dictionary containing persona data (tone, seniority, industry, etc.)
-        examples: Optional list of similar personas for reference
-        
-    Returns:
-        Dictionary with 5 message types: email, sms, linkedin_dm, whatsapp, instagram_dm
-        
-    Raises:
-        OllamaConnectionError: If Ollama is not accessible
+    Generate personalized outreach messages and use memory for consistency.
+
+    Flow:
+    1) Retrieve similar personas from memory when examples are not provided
+    2) Build prompt with persona + relevant examples
+    3) Generate messages via Ollama
+    4) Save current persona to memory after generation
     """
-    
-    # Check Ollama connection
+
     if not check_ollama_connection():
         raise OllamaConnectionError(
             f"Cannot connect to Ollama at {OLLAMA_HOST}. "
             "Please ensure Ollama is running: 'ollama serve'"
         )
-    
-    # Build the prompt
-    prompt = _build_prompt(persona, examples)
-    
+
+    local_examples = examples
+    if local_examples is None and use_memory_examples:
+        query = _persona_summary(persona)
+        try:
+            local_examples = retrieve_similar(query, top_k=top_k)
+            logger.info("Retrieved %d similar personas from memory", len(local_examples))
+        except Exception as exc:
+            logger.warning("Memory retrieval failed: %s", exc)
+            local_examples = []
+
+    prompt = _build_prompt(persona, local_examples or [])
+
     try:
-        # Call Ollama API
         response = requests.post(
             f"{OLLAMA_HOST}/api/generate",
             json={
@@ -77,77 +85,85 @@ def generate_messages(persona: Dict, examples: List[Dict] = None) -> Dict[str, s
                 "stream": False,
                 "temperature": 0.7,
             },
-            timeout=120,  # 2 minute timeout for generation
+            timeout=120,
         )
-        
+
         if response.status_code != 200:
             raise OllamaConnectionError(
                 f"Ollama API returned status {response.status_code}: {response.text}"
             )
-        
+
         response_text = response.json().get("response", "")
-        
-        # Parse and split the response into 5 messages
         messages = _parse_messages(response_text)
-        
+
+        if save_persona:
+            try:
+                store_persona(persona)
+                logger.info("Stored generated persona in memory")
+            except Exception as exc:
+                logger.warning("Failed to save persona to memory: %s", exc)
+
         logger.info("Messages generated successfully")
         return messages
-        
+
     except requests.exceptions.Timeout:
         raise OllamaConnectionError(
             "Ollama request timed out. The model may be too large or system is slow."
         )
-    except requests.exceptions.RequestException as e:
-        raise OllamaConnectionError(f"Request error: {str(e)}")
-    except json.JSONDecodeError as e:
-        raise OllamaConnectionError(f"Failed to parse Ollama response: {str(e)}")
+    except requests.exceptions.RequestException as exc:
+        raise OllamaConnectionError(f"Request error: {exc}")
+    except json.JSONDecodeError as exc:
+        raise OllamaConnectionError(f"Failed to parse Ollama response: {exc}")
 
 
-def _build_prompt(persona: Dict, examples: List[Dict] = None) -> str:
-    """
-    Build a comprehensive prompt for the LLM with persona context.
-    
-    Args:
-        persona: Persona data dictionary
-        examples: Optional similar personas for reference
-        
-    Returns:
-        Formatted prompt string
-    """
-    
-    tone_guidance = _get_tone_guidance(persona.get("tone", "formal"))
-    cta_suggestion = _get_cta_for_seniority(persona.get("seniority", "junior"))
-    
+
+def _build_prompt(persona: Dict, examples: List[Dict]) -> str:
+    """Build LLM prompt using persona context and memory examples."""
+    summary = _persona_summary(persona)
+    tone = _persona_tone(persona)
+    seniority = _persona_seniority(persona)
+    industry = _persona_industry(persona)
+    skills = _persona_skills(persona)
+
+    tone_guidance = _get_tone_guidance(tone)
+    cta_suggestion = _get_cta_for_seniority(seniority)
+
     examples_text = ""
     if examples:
-        examples_text = "\n## Reference Examples (for style/tone reference):\n"
-        for i, ex in enumerate(examples[:2], 1):
-            examples_text += f"Person {i}: {ex.get('persona_summary', 'N/A')}\n"
-    
-    prompt = f"""You are an expert B2B outreach copywriter. Your task is to generate highly personalized, 
-tone-matched outreach messages for 5 different channels. Each message should feel natural and human-written, 
-not generic or corporate. Include a clear, compelling call-to-action.
+        examples_text = "\n## Similar Past Personas (use style cues, do not copy text):\n"
+        for idx, ex in enumerate(examples[:3], 1):
+            examples_text += (
+                f"Example {idx}:\n"
+                f"- Summary: {_persona_summary(ex)}\n"
+                f"- Tone: {_persona_tone(ex)}\n"
+                f"- Seniority: {_persona_seniority(ex)}\n"
+                f"- Industry: {_persona_industry(ex)}\n"
+                f"- Skills: {', '.join(_persona_skills(ex))}\n"
+            )
+
+    prompt = f"""You are an expert B2B outreach copywriter. Your task is to generate highly personalized,
+tone-matched outreach messages for 5 channels. Keep messages natural and specific.
 
 ## Target Persona:
-Name: {persona.get('persona_summary', 'Unknown')}
-Tone: {persona.get('tone', 'professional')}
-Seniority Level: {persona.get('seniority', 'unknown')}
-Industry: {persona.get('industry', 'unknown')}
-Skills/Interests: {', '.join(persona.get('skills', []))}
-Communication Style: {tone_guidance}
-Recommended CTA: {cta_suggestion}
+Summary: {summary}
+Tone: {tone}
+Seniority Level: {seniority}
+Industry: {industry}
+Skills/Interests: {', '.join(skills)}
+Communication Style Guidance: {tone_guidance}
+Recommended CTA Style: {cta_suggestion}
 
 {examples_text}
 
 ## Instructions:
-Generate EXACTLY 5 personalized messages, one for each channel. Each message should:
-- Match the target person's communication style and tone
-- Include specific details about their role/industry/skills
-- Have a clear, compelling CTA appropriate for the channel
-- Be concise but personalized (not generic)
-- Sound natural and human, not AI-generated
+Generate EXACTLY 5 personalized messages (EMAIL, SMS, LINKEDIN_DM, WHATSAPP, INSTAGRAM_DM).
+Each message should:
+- Match the target tone and communication style
+- Include specific role/industry/skills cues
+- Include one clear CTA
+- Stay concise and channel-appropriate
 
-Format your response EXACTLY as follows (use these exact headers):
+Format your response EXACTLY as follows:
 
 ===EMAIL===
 [Subject: Brief subject line]
@@ -160,28 +176,19 @@ Format your response EXACTLY as follows (use these exact headers):
 [Message: Casual but professional LinkedIn message with CTA]
 
 ===WHATSAPP===
-[Message: Friendly, casual WhatsApp message with CTA and emojis if appropriate]
+[Message: Friendly WhatsApp message with CTA and emojis if appropriate]
 
 ===INSTAGRAM_DM===
-[Message: Friendly, casual Instagram DM with emojis and CTA]
+[Message: Friendly Instagram DM with emojis and CTA]
 
-Now generate the 5 messages for the above persona:
+Now generate the 5 messages for the above persona.
 """
-    
     return prompt
 
 
+
 def _parse_messages(response_text: str) -> Dict[str, str]:
-    """
-    Parse the LLM response and extract 5 messages.
-    
-    Args:
-        response_text: Raw response from Ollama
-        
-    Returns:
-        Dictionary with parsed messages for each channel
-    """
-    
+    """Parse the LLM response and extract channel messages."""
     messages = {
         "email": "",
         "sms": "",
@@ -189,8 +196,7 @@ def _parse_messages(response_text: str) -> Dict[str, str]:
         "whatsapp": "",
         "instagram_dm": "",
     }
-    
-    # Split by channel markers
+
     channels = {
         "===EMAIL===": "email",
         "===SMS===": "sms",
@@ -198,64 +204,114 @@ def _parse_messages(response_text: str) -> Dict[str, str]:
         "===WHATSAPP===": "whatsapp",
         "===INSTAGRAM_DM===": "instagram_dm",
     }
-    
+
     current_channel = None
-    current_text = []
-    
-    for line in response_text.split("\n"):
-        line = line.strip()
-        
-        # Check if this line is a channel marker
+    current_text: List[str] = []
+
+    for raw_line in response_text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+
         is_marker = False
         for marker, channel_name in channels.items():
             if marker in line:
-                # Save previous channel
                 if current_channel and current_text:
                     messages[current_channel] = "\n".join(current_text).strip()
-                
                 current_channel = channel_name
                 current_text = []
                 is_marker = True
                 break
-        
-        # If not a marker and we have a current channel, add to it
-        if not is_marker and current_channel and line:
+
+        if not is_marker and current_channel:
             current_text.append(line)
-    
-    # Save last channel
+
     if current_channel and current_text:
         messages[current_channel] = "\n".join(current_text).strip()
-    
-    # Fallback: If parsing failed, return with error messages
+
     for key in messages:
         if not messages[key]:
             messages[key] = f"[Error generating {key} message - please try again]"
-    
+
     return messages
 
 
+
+def _persona_summary(persona: Dict) -> str:
+    if persona.get("persona_summary"):
+        return str(persona.get("persona_summary"))
+
+    basic = persona.get("basic_info", {})
+    prof = persona.get("professional", {})
+    name = basic.get("name", "Unknown")
+    role = prof.get("primary_role", "professional")
+    company = prof.get("primary_company", "an organization")
+    return f"{name}, {role} at {company}"
+
+
+
+def _persona_tone(persona: Dict) -> str:
+    if persona.get("tone"):
+        return str(persona.get("tone"))
+    communication = persona.get("communication", {})
+    return str(communication.get("overall_style", communication.get("tone", "professional")))
+
+
+
+def _persona_seniority(persona: Dict) -> str:
+    if persona.get("seniority") and isinstance(persona.get("seniority"), str):
+        return str(persona.get("seniority"))
+    seniority = persona.get("seniority", {})
+    if isinstance(seniority, dict):
+        return str(seniority.get("level", "unknown"))
+    return "unknown"
+
+
+
+def _persona_industry(persona: Dict) -> str:
+    if persona.get("industry"):
+        return str(persona.get("industry"))
+    professional = persona.get("professional", {})
+    return str(professional.get("industry", "other"))
+
+
+
+def _persona_skills(persona: Dict) -> List[str]:
+    if isinstance(persona.get("skills"), list):
+        return [str(skill) for skill in persona.get("skills", [])]
+
+    interests = persona.get("interests_and_skills", {})
+    key_skills = interests.get("key_skills", [])
+    if isinstance(key_skills, list):
+        return [str(skill) for skill in key_skills]
+
+    return []
+
+
+
 def _get_tone_guidance(tone: str) -> str:
-    """Get guidance text based on tone type"""
     tone_map = {
-        "casual": "Use emojis sparingly, conversational language, abbreviations OK, friendly and approachable",
-        "formal": "Professional language, no slang, corporate tone, respectful and business-focused",
-        "mixed": "Balance between professional and casual, some emojis OK, warm but business-appropriate",
+        "very_casual": "Use conversational language, emojis can be frequent, keep it human and upbeat.",
+        "casual": "Use warm conversational language and light emojis when context fits.",
+        "mixed": "Balance professional and conversational language with minimal emojis.",
+        "formal": "Use professional language, no slang, respectful business-focused tone.",
+        "professional": "Use professional but approachable language.",
     }
     return tone_map.get(tone, "Professional but approachable")
 
 
+
 def _get_cta_for_seniority(seniority: str) -> str:
-    """Get appropriate CTA suggestion based on seniority level"""
     cta_map = {
-        "junior": "Quick chat / coffee chat / expertise sharing",
-        "senior": "Strategic discussion / partnership opportunity / thought leadership",
-        "founder": "Collaboration / partnership / growth opportunity",
+        "junior": "Quick learning-oriented chat / coffee chat",
+        "mid": "Practical collaboration discussion",
+        "senior": "Strategic discussion / thought leadership exchange",
+        "founder": "Partnership / growth collaboration",
         "executive": "Executive briefing / strategic partnership",
     }
     return cta_map.get(seniority, "Conversation / collaboration opportunity")
 
 
-# Example usage
 if __name__ == "__main__":
     sample_persona = {
         "persona_summary": "John Doe, Senior ML Engineer at Google, 5+ years, Python expert",
@@ -264,7 +320,7 @@ if __name__ == "__main__":
         "industry": "tech",
         "skills": ["Python", "ML", "PyTorch", "Distributed Systems"],
     }
-    
+
     try:
         messages = generate_messages(sample_persona)
         print("\n=== Generated Messages ===\n")
@@ -272,7 +328,6 @@ if __name__ == "__main__":
             print(f"\n{channel.upper()}:")
             print("-" * 50)
             print(message)
-            print()
-    except OllamaConnectionError as e:
-        print(f"Error: {e}")
+    except OllamaConnectionError as exc:
+        print(f"Error: {exc}")
         print("Make sure Ollama is running with: ollama serve")
